@@ -61,4 +61,4 @@ class BaseMiningTask(ABC):
     @abstractmethod
     def get_excel_column_widths(self) -> dict:
         """Column width mapping for the generated openpyxl table."""
-        pass
+        pass 
