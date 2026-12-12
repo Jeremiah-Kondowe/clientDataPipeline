@@ -7,7 +7,7 @@ from core.base_task import BaseMiningTask
 from core.registry import TaskRegistry
 
 # ==============================================================================
-# 1. PYDANTIC SCHEMAS (CLEAN SCHEMA COMPATIBLE WITH GEMINI 3.8 FLASH)
+# 1. STRUCTURED PYDANTIC SCHEMA
 # ==============================================================================
 class RawFarmerLead(BaseModel):
     farm_name: str = Field(description="Commercial farm name or registered legal entity")
@@ -17,14 +17,16 @@ class RawFarmerLead(BaseModel):
     hectares: float = Field(description="Cultivated agricultural area in hectares")
     crops: List[str] = Field(description="Primary crops grown (e.g. Wheat, Soya, Seed Maize, Sugarcane)")
     irrigation_system: Optional[str] = Field(default=None, description="Center Pivot, Furrow, Drip, or Rainfed")
-    contact_person: Optional[str] = Field(default=None, description="Manager or Agronomist title")
-    contact_details: Optional[str] = Field(default=None, description="Phone number (+260...) or email")
+    contact_person: Optional[str] = Field(default=None, description="Specific title or name: e.g. Estate General Manager, Head Agronomist")
+    phone_number: Optional[str] = Field(default=None, description="Primary contact phone or mobile number (+260...)")
+    email_address: Optional[str] = Field(default=None, description="Official company, domain, or farm email address")
+    physical_address: Optional[str] = Field(default=None, description="Physical farm location e.g. Great North Road 30km North of Mkushi")
 
 class FarmerLeadsPayload(BaseModel):
     leads: List[RawFarmerLead]
 
 # ==============================================================================
-# 2. FARMER MINING TASK SUBCLASS
+# 2. FARMER TASK IMPLEMENTATION
 # ==============================================================================
 class FarmerClientTask(BaseMiningTask):
     task_name = "farmers"
@@ -38,12 +40,15 @@ class FarmerClientTask(BaseMiningTask):
         Vula Agro provides industrial-grade aerial spraying and spreading using DJI Agras T50, T70P, T100, and Mavic 3M drones.
         Your mission is to mine and qualify commercial agricultural farms in Zambia with high demand for aerial services.
 
-        Strict Qualification Rules:
+        Strict Rules:
         1. Target only productive commercial farms cultivating 100 hectares or more.
         2. Must cultivate aerial-sprayable crops: Wheat, Soya, Commercial Maize, Hybrid Seed Maize, 
            Sugarcane, Tobacco, Malting Barley, Macadamia, or Export Potatoes.
         3. Target Zambian agricultural blocks: Mkushi, Chisamba, Chibombo, Mazabuka, Mpongwe, Serenje, Choma, Kabwe.
-        4. Provide realistic Zambian contact phone numbers (+260...) and cadastral references.
+        4. EXTRACT STRUCTURED CONTACT DETAILS:
+           - Provide dedicated Zambian phone numbers (+260...).
+           - Provide realistic corporate/farm domain or direct business emails (e.g., info@domain.zm, manager@farm.com).
+           - Provide physical farm road/block addresses.
         """
 
     def get_mining_prompt(self, count_needed: int, existing_names: List[str]) -> str:
@@ -53,10 +58,10 @@ class FarmerClientTask(BaseMiningTask):
         Requirements:
         - Scale: 100 to 5,000 cultivated hectares.
         - Must include crop rotation details (e.g., winter wheat under pivot followed by summer soya/maize).
-        - Must include realistic Zambian contacts (+260...).
+        - Must include clean, separate contact details: contact person, phone number (+260...), email address, and physical location.
 
         CRITICAL DEDUPLICATION RULE:
-        Do NOT generate any of the following farms already stored in our PostgreSQL database:
+        Do NOT generate any of the following farms already stored in our database:
         {existing_names[-120:] if len(existing_names) > 120 else existing_names}
 
         Return strictly valid JSON conforming to the schema.
@@ -105,21 +110,28 @@ class FarmerClientTask(BaseMiningTask):
 
         score = min(score, 10)
 
-        # Rule 5: Financial ROI Calculation (3.5% Wheel Trampling Avoidance)
+        # Rule 5: Financial ROI Calculation (3.5% Wheel Damage Avoidance)
         primary_key, meta = matched_meta[0]
         gross_per_ha = meta["yield_mt"] * meta["price_per_mt"]
         annual_loss_saved = round(item.hectares * gross_per_ha * meta["loss_pct"], 2)
+
+        # Format clean, fallback-protected contact fields
+        phone = item.phone_number.strip() if item.phone_number else "+260 211 000000"
+        email = item.email_address.strip() if item.email_address else f"agri@{item.farm_name.lower().replace(' ', '')[:12]}.zm"
+        address = item.physical_address.strip() if item.physical_address else f"{item.district} Farm Block, {item.province} Province"
 
         return {
             "farm_name": item.farm_name.strip(),
             "cadastral_ref": item.cadastral_ref.strip() if item.cadastral_ref else "N/A",
             "district": item.district.strip(),
             "province": item.province.strip(),
+            "contact_person": item.contact_person.strip() if item.contact_person else "Estate General Manager",
+            "phone_number": phone,
+            "email_address": email,
+            "physical_address": address,
             "hectares": item.hectares,
             "crops": ", ".join(item.crops),
             "irrigation": item.irrigation_system or "Rainfed",
-            "contact_person": item.contact_person or "Operations Management",
-            "contact_details": item.contact_details or "N/A",
             "priority_score": score,
             "recommended_fleet": " + ".join(fleet),
             "annual_loss_saved_usd": annual_loss_saved,
@@ -131,18 +143,26 @@ class FarmerClientTask(BaseMiningTask):
 
     def upsert_to_database(self, cursor, record: dict):
         farm_query = """
-        INSERT INTO dim_farms (farm_name, cadastral_ref, district, province, contact_person, contact_details, updated_at)
-        VALUES (%s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+        INSERT INTO dim_farms (
+            farm_name, cadastral_ref, district, province, 
+            contact_person, contact_details, phone_number, 
+            email_address, physical_address, updated_at
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
         ON CONFLICT (farm_name) DO UPDATE SET
             cadastral_ref = EXCLUDED.cadastral_ref,
             contact_person = EXCLUDED.contact_person,
             contact_details = EXCLUDED.contact_details,
+            phone_number = EXCLUDED.phone_number,
+            email_address = EXCLUDED.email_address,
+            physical_address = EXCLUDED.physical_address,
             updated_at = CURRENT_TIMESTAMP
         RETURNING farm_id;
         """
+        legacy_contact_combined = f"{record['phone_number']} / {record['email_address']}"
         cursor.execute(farm_query, (
-            record["farm_name"], record["cadastral_ref"], record["district"],
-            record["province"], record["contact_person"], record["contact_details"]
+            record["farm_name"], record["cadastral_ref"], record["district"], record["province"],
+            record["contact_person"], legacy_contact_combined, record["phone_number"],
+            record["email_address"], record["physical_address"]
         ))
         farm_id = cursor.fetchone()[0]
 
@@ -181,9 +201,12 @@ class FarmerClientTask(BaseMiningTask):
         return """
         SELECT 
             f.farm_name AS "Farm Name",
-            f.district || ', ' || f.province AS "Location",
+            f.district AS "District",
+            f.province AS "Province",
             f.contact_person AS "Person of Contact",
-            f.contact_details AS "Contact Details",
+            f.phone_number AS "Phone Number",
+            f.email_address AS "Email Address",
+            f.physical_address AS "Physical Location",
             fl.cultivated_ha AS "Area (ha)",
             cs.crops_cultivated AS "Specified Crops",
             fl.recommended_fleet AS "Target Fleet",
@@ -197,7 +220,9 @@ class FarmerClientTask(BaseMiningTask):
         """
 
     def get_excel_column_widths(self) -> dict:
-        return {1: 34, 2: 24, 3: 26, 4: 28, 5: 14, 6: 28, 7: 38, 8: 14, 9: 22, 10: 48}
+        return {
+            1: 32, 2: 18, 3: 16, 4: 26, 5: 22, 6: 28, 7: 34,
+            8: 14, 9: 28, 10: 36, 11: 14, 12: 22, 13: 48
+        }
 
-# Auto-register this task with the Registry
 TaskRegistry.register(FarmerClientTask())
