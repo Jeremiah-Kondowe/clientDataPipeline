@@ -15,7 +15,7 @@ class Config:
 
     # AI Configuration
     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-    GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+    GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen")
 
     # PostgreSQL Database Configuration
     PG_HOST = os.getenv("PG_HOST", "localhost")
